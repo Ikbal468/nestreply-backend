@@ -11,8 +11,36 @@ import pino from 'pino';
 // 🤖 BOT CONFIGURATION 🤖
 // Modify these variables to change how the bot behaves.
 // ============================================================================
-const TARGET_NUMBERS = ['60183894638', '601170000320', '60103871227'];
-const AUTO_REPLY_TEXT = "🤖 *Iqbal's WhatsApp Bot* 🤖\n\nHello there! I am Iqbal's custom-built automated assistant. Iqbal is currently busy (likely gaming or working) and cannot come to his phone right now.\n\nYour message has been safely received. He will reply to you as soon as he is free, so please wait for a while and kindly do not spam messages!";
+interface SessionBotConfig {
+  ownerName: string;
+  enableAutoReply: boolean;
+  targetNumbers?: string[];
+  autoReplyText?: string;
+}
+
+const DEFAULT_IQBAL_REPLY_TEXT = "🤖 *Iqbal's WhatsApp Bot* 🤖\n\nHello there! I am Iqbal's custom-built automated assistant. Iqbal is currently busy (likely gaming or working) and cannot come to his phone right now.\n\nYour message has been safely received. He will reply to you as soon as he is free, so please wait for a while and kindly do not spam messages!";
+
+const SESSION_CONFIGS: Record<string, SessionBotConfig> = {
+  // Iqbal's two sessions
+  bot1: {
+    ownerName: 'Iqbal',
+    enableAutoReply: true,
+    targetNumbers: ['60183894638', '601170000320', '60103871227'],
+    autoReplyText: DEFAULT_IQBAL_REPLY_TEXT,
+  },
+  bot2: {
+    ownerName: 'Iqbal',
+    enableAutoReply: true,
+    targetNumbers: ['60183894638', '601170000320', '60103871227'],
+    autoReplyText: DEFAULT_IQBAL_REPLY_TEXT,
+  },
+  // Ajiq's session - Anti-Delete ONLY (no auto-reply)
+  ajiq: {
+    ownerName: 'Ajiq',
+    enableAutoReply: false,
+  },
+};
+
 const DEBOUNCE_DELAY_MS = 5000;
 const HUMAN_MUTE_DURATION_MS = 60 * 60 * 1000; // 1 hour in milliseconds
 const BOT_COOLDOWN_DURATION_MS = 60 * 60 * 1000; // 1 hour in milliseconds
@@ -240,7 +268,8 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
                 
                 const activeSock = this.sockets.get(sessionId);
                 if (activeSock) {
-                   const callOutText = `🤖 *Iqbal's WhatsApp Bot* 🤖\n\n_System detecting a deleted message..._\n\n${deletedText ? `*Recovered Message:*\n${deletedText}` : '*Recovered Media:*\n(Forwarding below)'}`;
+                   const sessionConfig = SESSION_CONFIGS[sessionId] || { ownerName: sessionId, enableAutoReply: false };
+                   const callOutText = `🤖 *${sessionConfig.ownerName}'s WhatsApp Bot* 🤖\n\n_System detecting a deleted message..._\n\n${deletedText ? `*Recovered Message:*\n${deletedText}` : '*Recovered Media:*\n(Forwarding below)'}`;
                    
                    await activeSock.sendMessage(msg.key.remoteJid, { text: callOutText });
                    
@@ -270,7 +299,14 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
             } catch (err) {}
           }
 
-          const targetNumbers = TARGET_NUMBERS.map(n => this.normalizeNumber(n.trim()));
+          const sessionConfig = SESSION_CONFIGS[sessionId] || { ownerName: sessionId, enableAutoReply: false };
+
+          // If auto-reply is disabled for this session (e.g. Ajiq), stop here
+          if (!sessionConfig.enableAutoReply || !sessionConfig.targetNumbers?.length) {
+            return;
+          }
+
+          const targetNumbers = sessionConfig.targetNumbers.map(n => this.normalizeNumber(n.trim()));
 
           this.logger.log(`[TRACE][${sessionId}] Received msg from ${senderNumber} (raw JID: ${remoteJid})`);
 
@@ -335,7 +371,7 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
           }
 
           const delayMs = DEBOUNCE_DELAY_MS;
-          const autoReplyText = AUTO_REPLY_TEXT;
+          const autoReplyText = sessionConfig.autoReplyText || DEFAULT_IQBAL_REPLY_TEXT;
 
           const timer = setTimeout(async () => {
             this.logger.log(`[${sessionId}] Debounce finished for ${senderNumber}, sending auto-reply.`);
