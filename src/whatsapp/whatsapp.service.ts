@@ -55,6 +55,9 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   // Multi-Tenant Maps
   private sockets = new Map<string, WASocket>();
   private connectedNumbers = new Map<string, string>();
+  private reconnectTimers = new Map<string, NodeJS.Timeout>();
+  private reconnectAttempts = new Map<string, number>();
+  private readonly maxReconnectAttempts = 5;
   private debounceTimers = new Map<string, NodeJS.Timeout>();
   private humanMuteTimers = new Map<string, NodeJS.Timeout>();
   private botCooldownTimers = new Map<string, NodeJS.Timeout>();
@@ -80,6 +83,10 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy() {
+    for (const timer of this.reconnectTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.reconnectTimers.clear();
     for (const [sessionId, sock] of this.sockets.entries()) {
       await sock.end(undefined);
     }
@@ -176,12 +183,32 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       return;
     }
 
-    const { makeWASocket, DisconnectReason, fetchLatestBaileysVersion } = this.baileys;
+    const { makeWASocket, DisconnectReason, fetchLatestWaWebVersion } = this.baileys;
 
     const authState = await this.useTypeOrmAuthState(sessionId);
-    
-    const { version, isLatest } = await fetchLatestBaileysVersion();
-    this.logger.log(`Using WA v${version.join('.')}, isLatest: ${isLatest}`);
+
+    let version: [number, number, number] = [2, 3000, 1056633114];
+    const envVersion = process.env.WHATSAPP_WA_VERSION;
+    if (envVersion) {
+      const parts = envVersion.split(/[.,]/).map(Number);
+      if (parts.length === 3 && parts.every((n) => !Number.isNaN(n))) {
+        version = parts as [number, number, number];
+        this.logger.log(`Using WHATSAPP_WA_VERSION from env: ${version.join('.')}`);
+      }
+    } else {
+      try {
+        const waVersion = await fetchLatestWaWebVersion({});
+        const v = waVersion?.version;
+        if (v && v.join('.') !== '2.3000.1043857760') {
+          version = v;
+          this.logger.log(`Using WA Web v${version.join('.')}`);
+        } else {
+          this.logger.warn(`fetchLatestWaWebVersion returned stale/empty (${v?.join('.')}); using fallback v${version.join('.')}`);
+        }
+      } catch (e) {
+        this.logger.warn(`fetchLatestWaWebVersion failed: ${(e as Error).message}; using fallback v${version.join('.')}`);
+      }
+    }
 
     const sock = makeWASocket({
       version,
@@ -210,23 +237,38 @@ export class WhatsappService implements OnModuleInit, OnModuleDestroy {
       const { connection, lastDisconnect } = update;
 
       if (connection === 'close') {
-        const shouldReconnect = (lastDisconnect?.error as any)?.output?.statusCode !== DisconnectReason.loggedOut;
-        this.logger.log(`Connection closed for ${sessionId}. Status: ${(lastDisconnect?.error as any)?.output?.statusCode}. Reconnecting: ${shouldReconnect}`);
-        
+        const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+        const attempts = this.reconnectAttempts.get(sessionId) ?? 0;
+        const shouldReconnect = !isLoggedOut && attempts < this.maxReconnectAttempts;
+        this.logger.log(`Connection closed for ${sessionId}. Status: ${statusCode}. Reconnecting: ${shouldReconnect}`);
+
+        this.sockets.delete(sessionId);
+
         if (shouldReconnect) {
-          this.logger.log(`🔄 Reconnecting ${sessionId} in 2 seconds...`);
-          setTimeout(() => {
-            this.sockets.delete(sessionId);
-            this.connectToWhatsApp(sessionId);
-          }, 2000);
-        } else {
+          const delay = Math.min(2000 * Math.pow(2, attempts), 30000);
+          this.reconnectAttempts.set(sessionId, attempts + 1);
+          this.logger.log(`🔄 Reconnecting ${sessionId} in ${delay / 1000} seconds (attempt ${attempts + 1}/${this.maxReconnectAttempts})...`);
+          const existingTimer = this.reconnectTimers.get(sessionId);
+          if (existingTimer) clearTimeout(existingTimer);
+          this.reconnectTimers.set(
+            sessionId,
+            setTimeout(() => {
+              this.reconnectTimers.delete(sessionId);
+              this.connectToWhatsApp(sessionId);
+            }, delay),
+          );
+        } else if (isLoggedOut) {
           this.logger.log(`❌ ${sessionId} logged out permanently. Clearing credentials.`);
-          this.sockets.delete(sessionId);
+          this.reconnectAttempts.delete(sessionId);
           this.connectedNumbers.delete(sessionId);
           await this.clearDbAuth(sessionId);
+        } else {
+          this.logger.error(`❌ Stopped reconnecting ${sessionId} after ${this.maxReconnectAttempts} failed attempts (last status: ${statusCode}).`);
         }
       } else if (connection === 'open') {
         this.logger.log(`✅ ${sessionId} Connected to WhatsApp Successfully!`);
+        this.reconnectAttempts.set(sessionId, 0);
         if (sock.user) {
           const id = sock.user.id.split(':')[0];
           this.connectedNumbers.set(sessionId, id);
